@@ -1,39 +1,4 @@
-"""
-Web Extraction AI Agent
-========================
-A LangGraph + LangChain agent that:
-  1. Tries a fast, browser-free HTTP fetch first; only falls back to a full
-     Playwright-rendered browser if the page actually needs JS to show
-     content (two-tier fetching — much faster on the many pages that don't
-     need a browser at all).
-  2. Strips boilerplate (nav/footer/script/style/ads) and converts the main
-     content to clean Markdown, while separately extracting every real
-     same-domain <a href> link on the page (for reliable crawling — not
-     inferred from LLM output).
-  3. Uses a local Ollama chat model with `with_structured_output()` to
-     extract a structured summary (title, metadata, summary, key points,
-     tables) into a Pydantic schema.
-  4. Verifies grounding: checks every key point and table row against the
-     actual cleaned Markdown (word-overlap heuristic) and drops anything
-     that doesn't sufficiently match real source content — a trust layer
-     against LLM hallucination, especially on tables it may have invented
-     structure for.
-  5. Formats a final JSON-serializable result.
-  6. Optionally crawls: given a starting URL, follows same-domain links up
-     to a depth/page-count limit, running pages concurrently.
-
-Run a single page:
-    python agent.py https://example.com
-
-Run a crawl:
-    python agent.py https://example.com --crawl --max-depth 2 --max-pages 15
-
-Requires a running local Ollama instance with a model pulled (e.g.
-`ollama pull llama3.1`) and the Playwright Chromium browser installed
-(`playwright install chromium`). See README.md for setup details.
-"""
-
-from __future__ import annotations
+from __future__ annotations
 
 import argparse
 import asyncio
@@ -56,29 +21,20 @@ from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import StateGraph, END
 from pydantic import BaseModel, Field
 
-# ---------------------------------------------------------------------------
-# Config / logging
-# ---------------------------------------------------------------------------
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("web_extraction_agent")
 
 MAX_RETRIES = 3
 PAGE_LOAD_TIMEOUT_MS = 30_000
-MAX_MARKDOWN_CHARS_FOR_LLM = 15_000  # keep prompt size sane for large pages
+MAX_MARKDOWN_CHARS_FOR_LLM = 15_000
 
 FAST_FETCH_TIMEOUT_S = 8.0
-MIN_STATIC_TEXT_CHARS = 200  # below this, assume the page needs JS to render real content
+MIN_STATIC_TEXT_CHARS = 200
 MAX_DISCOVERED_LINKS = 50
 
 
-# ---------------------------------------------------------------------------
-# 1. Structured output schema (Pydantic)
-# ---------------------------------------------------------------------------
-
 class TableData(BaseModel):
-    """A single table extracted from the page."""
-
     caption: Optional[str] = Field(
         default=None, description="Title/caption of the table, if any"
     )
@@ -89,8 +45,6 @@ class TableData(BaseModel):
 
 
 class PageExtraction(BaseModel):
-    """Structured representation of a scraped web page."""
-
     title: str = Field(description="The page's main title/headline, as plain text (no markdown syntax)")
     metadata: Dict[str, str] = Field(
         default_factory=dict,
@@ -109,10 +63,6 @@ class PageExtraction(BaseModel):
     )
 
 
-# ---------------------------------------------------------------------------
-# 2. Graph state
-# ---------------------------------------------------------------------------
-
 class State(TypedDict):
     url: str
     depth: int
@@ -122,25 +72,14 @@ class State(TypedDict):
     extracted_data: Optional[dict]
     errors: List[str]
     retry_count: int
-    status: str  # "pending" | "success" | "failed"
-    fetch_method: Optional[str]      # "fast_http" | "playwright_render"
-    discovered_links: List[str]      # real same-domain hrefs found on the page
-    native_metadata: Dict[str, str]  # ground-truth <title>/meta tags, extracted deterministically
-    timings: Dict[str, float]        # seconds spent per stage, for demo/metrics
+    status: str
+    fetch_method: Optional[str]
+    discovered_links: List[str]
+    native_metadata: Dict[str, str]
+    timings: Dict[str, float]
 
-
-# ---------------------------------------------------------------------------
-# 3. Nodes
-# ---------------------------------------------------------------------------
 
 async def _try_fast_fetch(url: str) -> Optional[str]:
-    """Attempt a lightweight HTTP GET with no browser.
-
-    Returns the HTML if the page appears to already contain meaningful
-    visible text without JS execution; returns None if the fetch failed or
-    the page looks like an empty JS-shell (SPA root div, near-zero text),
-    signalling that a full Playwright render is needed instead.
-    """
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=FAST_FETCH_TIMEOUT_S) as client:
             resp = await client.get(
@@ -163,7 +102,6 @@ async def _try_fast_fetch(url: str) -> Optional[str]:
 
 
 async def _playwright_fetch(url: str) -> str:
-    """Full browser render for JS-heavy pages the fast path couldn't handle."""
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -174,7 +112,6 @@ async def _playwright_fetch(url: str) -> str:
         )
         page = await context.new_page()
         await page.goto(url, wait_until="networkidle", timeout=PAGE_LOAD_TIMEOUT_MS)
-        # Give lazy-loaded / client-rendered content a moment to settle.
         await page.wait_for_timeout(1500)
         html = await page.content()
         await browser.close()
@@ -182,13 +119,11 @@ async def _playwright_fetch(url: str) -> str:
 
 
 async def fetch_webpage(state: State) -> State:
-    """Two-tier fetch: fast static HTTP GET first, Playwright browser only if needed."""
     url = state["url"]
     attempt = state.get("retry_count", 0) + 1
     logger.info("[fetch_webpage] Attempt %d/%d for %s", attempt, MAX_RETRIES, url)
     start = time.perf_counter()
 
-    # Tier 1: fast, browser-free fetch.
     html = await _try_fast_fetch(url)
     if html:
         elapsed = time.perf_counter() - start
@@ -202,7 +137,6 @@ async def fetch_webpage(state: State) -> State:
             "timings": {**state.get("timings", {}), "fetch": elapsed},
         }
 
-    # Tier 2: fall back to a real browser render.
     try:
         html = await _playwright_fetch(url)
         elapsed = time.perf_counter() - start
@@ -221,27 +155,21 @@ async def fetch_webpage(state: State) -> State:
         logger.warning(msg)
         return {**state, "retry_count": attempt, "status": "pending", "errors": [*state["errors"], msg]}
 
-    except Exception as e:  # noqa: BLE001 - want to capture any Playwright/network failure
+    except Exception as e:
         msg = f"Error fetching {url}: {e}"
         logger.error(msg)
         return {**state, "retry_count": attempt, "status": "pending", "errors": [*state["errors"], msg]}
 
 
 def route_after_fetch(state: State) -> str:
-    """Conditional edge: retry fetch on failure (up to MAX_RETRIES), else continue or bail out."""
     if state["status"] == "success":
         return "clean_content"
     if state["retry_count"] < MAX_RETRIES:
         return "fetch_webpage"
-    # Retries exhausted — skip straight to output with the recorded errors.
     return "format_output"
 
 
 def _extract_same_domain_links(html: str, base_url: str, limit: int = MAX_DISCOVERED_LINKS) -> List[str]:
-    """Pull every real <a href> on the page, resolve to absolute URLs, keep
-    only same-domain links, dedupe, and drop fragments. This is the reliable
-    link source used for crawling (as opposed to the LLM's `internal_links`,
-    which is just a best-effort text summary of links it noticed)."""
     soup = BeautifulSoup(html, "html.parser")
     domain = urlparse(base_url).netloc
     seen: List[str] = []
@@ -264,11 +192,6 @@ def _extract_same_domain_links(html: str, base_url: str, limit: int = MAX_DISCOV
 
 
 def _extract_native_metadata(html: str, base_url: str) -> Dict[str, str]:
-    """Pull ground-truth metadata straight from the HTML — <title>, meta
-    description/author, and OpenGraph tags. This is deterministic and always
-    correct, unlike asking the LLM to guess a title from (possibly
-    truncated) Markdown, which fails on portal/hub pages that don't have a
-    single clean <h1> up top."""
     soup = BeautifulSoup(html, "html.parser")
     meta: Dict[str, str] = {}
 
@@ -294,8 +217,6 @@ def _extract_native_metadata(html: str, base_url: str) -> Dict[str, str]:
 
 
 def clean_content(state: State) -> State:
-    """Strip boilerplate (nav/footer/script/style/ads), convert main content
-    to Markdown, and separately extract real same-domain links for crawling."""
     html = state.get("raw_html") or ""
     if not html:
         return {**state, "errors": [*state["errors"], "No HTML available to clean"]}
@@ -307,13 +228,11 @@ def clean_content(state: State) -> State:
 
         soup = BeautifulSoup(html, "html.parser")
 
-        # Remove obviously non-content elements outright.
         for tag in soup(
             ["script", "style", "noscript", "svg", "iframe", "nav", "footer", "header", "aside", "form"]
         ):
             tag.decompose()
 
-        # Heuristic removal of common boilerplate containers by class/id name.
         boilerplate_hints = ["nav", "footer", "sidebar", "advert", "cookie", "menu", "breadcrumb", "banner"]
         for hint in boilerplate_hints:
             for tag in soup.find_all(attrs={"class": lambda c: c and hint in " ".join(c).lower()}):
@@ -321,11 +240,9 @@ def clean_content(state: State) -> State:
             for tag in soup.find_all(attrs={"id": lambda i: i and hint in i.lower()}):
                 tag.decompose()
 
-        # Prefer <main> or <article> if present; fall back to <body>, then the whole doc.
         main = soup.find("main") or soup.find("article") or soup.body or soup
 
         markdown = md(str(main), heading_style="ATX")
-        # Collapse 3+ consecutive blank lines down to a single blank line.
         lines = markdown.splitlines()
         collapsed: List[str] = []
         blank_run = 0
@@ -347,19 +264,13 @@ def clean_content(state: State) -> State:
             "timings": {**state.get("timings", {}), "clean": elapsed},
         }
 
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         msg = f"Error cleaning content: {e}"
         logger.error(msg)
         return {**state, "errors": [*state["errors"], msg]}
 
 
 def get_llm() -> ChatOllama:
-    """Instantiate the chat model used for structured extraction.
-
-    Uses a local Ollama model — no API key, no cost. Make sure the Ollama
-    app/service is running and that you've pulled the model at least once
-    (`ollama pull llama3.1`).
-    """
     model_name = os.getenv("LLM_MODEL", "llama3.1")
     base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     return ChatOllama(model=model_name, base_url=base_url, temperature=0)
@@ -385,7 +296,6 @@ EXTRACTION_PROMPT = ChatPromptTemplate.from_messages(
 
 
 async def extract_structured_data(state: State) -> State:
-    """Use an LLM with structured output to extract page data into the PageExtraction schema."""
     markdown = state.get("cleaned_markdown")
     if not markdown:
         return {**state, "errors": [*state["errors"], "No cleaned markdown available for extraction"]}
@@ -403,9 +313,6 @@ async def extract_structured_data(state: State) -> State:
         )
         elapsed = time.perf_counter() - start
 
-        # Prefer deterministic, ground-truth values over the LLM's guess —
-        # the <title> tag and meta tags are always correct; an LLM reading
-        # truncated Markdown can pick up the wrong heading on complex pages.
         data = result.model_dump()
         native = state.get("native_metadata", {})
         if native.get("title"):
@@ -422,14 +329,13 @@ async def extract_structured_data(state: State) -> State:
             "timings": {**state.get("timings", {}), "extract": elapsed},
         }
 
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         msg = f"Error during structured extraction: {e}"
         logger.error(msg)
         return {**state, "errors": [*state["errors"], msg]}
 
 
 def format_output(state: State) -> State:
-    """Assemble the final, JSON-serializable output payload."""
     output = {
         "url": state["url"],
         "depth": state["depth"],
@@ -447,10 +353,6 @@ def format_output(state: State) -> State:
     return {**state, "extracted_data": output}
 
 
-# ---------------------------------------------------------------------------
-# 4. Graph assembly
-# ---------------------------------------------------------------------------
-
 def build_graph():
     graph = StateGraph(State)
 
@@ -461,7 +363,6 @@ def build_graph():
 
     graph.set_entry_point("fetch_webpage")
 
-    # Conditional edge: retry fetch on error (max 3 attempts), otherwise proceed.
     graph.add_conditional_edges(
         "fetch_webpage",
         route_after_fetch,
@@ -497,10 +398,6 @@ def _initial_state(url: str, max_depth: int, depth: int = 0) -> State:
     }
 
 
-# ---------------------------------------------------------------------------
-# 5. Single-page runner (+ streaming variant for UIs)
-# ---------------------------------------------------------------------------
-
 async def run_agent(url: str, max_depth: int = 1, depth: int = 0) -> dict:
     app = build_graph()
     final_state = await app.ainvoke(_initial_state(url, max_depth, depth))
@@ -511,12 +408,6 @@ NODE_ORDER = ["fetch_webpage", "clean_content", "extract_structured_data", "form
 
 
 async def stream_agent_events(url: str, max_depth: int = 1, depth: int = 0):
-    """Yield (node_name, phase, payload) tuples as the graph executes.
-
-    phase is 'start' or 'end'. On the final 'end' event for format_output,
-    payload is the finished output dict. Intended for driving a live UI
-    (e.g. the Streamlit app) without waiting for the whole run to finish.
-    """
     app = build_graph()
     async for event in app.astream_events(_initial_state(url, max_depth, depth), version="v2"):
         name = event.get("name")
@@ -530,23 +421,12 @@ async def stream_agent_events(url: str, max_depth: int = 1, depth: int = 0):
             yield (name, "end", output)
 
 
-# ---------------------------------------------------------------------------
-# 6. Recursive crawler
-# ---------------------------------------------------------------------------
-
 async def crawl_site(
     start_url: str,
     max_depth: int = 1,
     max_pages: int = 15,
     concurrency: int = 3,
 ) -> List[dict]:
-    """Breadth-first crawl of same-domain pages starting at `start_url`.
-
-    Uses the real `discovered_links` extracted from each page's HTML (not
-    LLM-inferred links) to decide what to visit next. Runs pages within each
-    depth level concurrently, capped by `concurrency`, and stops once
-    `max_pages` pages have been visited or `max_depth` is exceeded.
-    """
     domain = urlparse(start_url).netloc
     visited: set[str] = set()
     queue: deque[tuple[str, int]] = deque([(start_url, 0)])
@@ -581,10 +461,6 @@ async def crawl_site(
 
     return results
 
-
-# ---------------------------------------------------------------------------
-# 7. CLI
-# ---------------------------------------------------------------------------
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Web Extraction AI Agent")
